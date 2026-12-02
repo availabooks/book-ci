@@ -1,0 +1,184 @@
+# Builds and publishes an AvailaBooks book from its own GitHub repository.
+#
+# A book repo calls this from a three-line workflow (see README.md). The run
+# uses the minutes of whoever owns that repo, and is free on public repos.
+#
+#   manuscript      -> availabooks.com/<slug>/ (production)
+#   any other branch -> an unlisted preview at <branch>.book-<slug>.pages.dev
+#
+# Two jobs, so the book's own content never runs where credentials exist:
+#   build   reads the book and runs pandoc. No token, no OIDC.
+#   deploy  never checks out the book. It proves itself to the AvailaBooks app
+#           with GitHub's OIDC token and gets a 10-minute Cloudflare token for
+#           the book's own Pages project, decided by the app from the slug.
+# The app only answers runs of THIS file, from main or a vN tag, on a
+# GitHub-hosted runner, in the repository a book owner linked to the book.
+
+name: Publish book
+
+on:
+  workflow_call:
+    outputs:
+      url:
+        description: Where the book (or preview) can be read.
+        value: ${{ jobs.deploy.outputs.url }}
+
+permissions: {}
+
+env:
+  APP_ORIGIN: https://app.availabooks.com
+  # The availabooks CLI, bundled from book-tools (author/cli: npm run bundle)
+  # and attached to a release of this repo.
+  CLI_URL: https://github.com/availabooks/book-ci/releases/download/cli-0.0.1/availabooks.cjs
+  CLI_SHA256: 1b87acab2b20ac913610dcc418628373aa7c2c7b945e36f40807ee7e8e427716
+  # pandoc-crossref must be the release built for this exact pandoc.
+  PANDOC_URL: https://github.com/jgm/pandoc/releases/download/3.9.0.2/pandoc-3.9.0.2-1-amd64.deb
+  PANDOC_SHA256: ce4ac48f48aa7eadc1f5dbdf3449a1739f188ecb8c5421c5adc070fe7479e567
+  CROSSREF_URL: https://github.com/lierdakil/pandoc-crossref/releases/download/v0.3.24/pandoc-crossref-Linux-X64.tar.xz
+  CROSSREF_SHA256: 0a019c6627347fc2fd72ecf7df8f95fb7929ceb84fc0fbb0340a6f53cd34fd95
+  WRANGLER_VERSION: 4.157.0
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      slug: ${{ steps.slug.outputs.slug }}
+    steps:
+      - name: Check out the book
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: src
+          persist-credentials: false
+
+      # The CLI looks narration clips up by folder name, so the book goes in
+      # books/<appSlug>, as in the monorepo.
+      - name: Read the book's slug
+        id: slug
+        run: |
+          slug=$(jq -r '.appSlug // empty' src/config.json)
+          if ! [[ "$slug" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+            echo "::error file=config.json::config.json needs an appSlug of lowercase letters, digits and hyphens (found '$slug')."
+            exit 1
+          fi
+          mkdir books
+          mv src "books/$slug"
+          echo "slug=$slug" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Install pandoc, pandoc-crossref and the availabooks CLI
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL -o pandoc.deb "$PANDOC_URL"
+          curl -fsSL -o crossref.tar.xz "$CROSSREF_URL"
+          curl -fsSL -o availabooks.cjs "$CLI_URL"
+          sha256sum -c <<EOF
+          $PANDOC_SHA256  pandoc.deb
+          $CROSSREF_SHA256  crossref.tar.xz
+          $CLI_SHA256  availabooks.cjs
+          EOF
+          sudo apt-get install -y --no-install-recommends ./pandoc.deb
+          mkdir -p bin
+          tar -xJf crossref.tar.xz -C bin pandoc-crossref
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          pandoc --version | head -1
+          bin/pandoc-crossref --version
+
+      - name: Build
+        env:
+          SLUG: ${{ steps.slug.outputs.slug }}
+        run: node "$RUNNER_TEMP/availabooks.cjs" ci-build --book "books/$SLUG" --out site --catalog catalog.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: |
+            site
+            catalog.json
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    outputs:
+      url: ${{ steps.deploy.outputs.url }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: ${{ runner.temp }}/out
+
+      - name: Deploy
+        id: deploy
+        env:
+          SLUG: ${{ needs.build.outputs.slug }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/out"
+          site="$out/site"
+
+          # A static book never needs Pages Functions; don't upload any.
+          rm -rf "$site/_worker.js" "$site/functions" "$site/_routes.json"
+
+          # Calls the AvailaBooks app with this run's OIDC token; prints the
+          # app's message and stops on any error.
+          app() {
+            local path=$1; shift
+            local body status
+            body=$(curl -sS -X POST -H "Authorization: Bearer $oidc" -w $'\n%{http_code}' "$@" "$APP_ORIGIN$path")
+            status=${body##*$'\n'}
+            body=${body%$'\n'*}
+            if [[ "$status" != 2* ]]; then
+              echo "::error::AvailaBooks refused $path (HTTP $status): $(jq -r '.message // .error // .' <<<"$body" 2>/dev/null || echo "$body")" >&2
+              exit 1
+            fi
+            printf '%s' "$body"
+          }
+
+          oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$APP_ORIGIN" | jq -r .value)
+          echo "::add-mask::$oidc"
+
+          grant=$(app "/api/ci/books/$SLUG/deploy-token")
+          token=$(jq -r .token <<<"$grant")
+          echo "::add-mask::$token"
+          project=$(jq -r .projectName <<<"$grant")
+          branch=$(jq -r .branch <<<"$grant")
+          production=$(jq -r .production <<<"$grant")
+
+          export CLOUDFLARE_API_TOKEN=$token
+          export CLOUDFLARE_ACCOUNT_ID=$(jq -r .accountId <<<"$grant")
+          # Run wrangler from an empty folder so no wrangler config or
+          # functions/ directory is picked up from anywhere.
+          cd "$(mktemp -d)"
+          wrangler() { npx --yes "wrangler@$WRANGLER_VERSION" "$@"; }
+
+          if ! create=$(wrangler pages project create "$project" --production-branch main 2>&1); then
+            grep -qi "already exists" <<<"$create" || { echo "$create"; exit 1; }
+          fi
+
+          log=$(wrangler pages deploy "$site" --project-name "$project" --branch "$branch" \
+            --commit-hash "$GITHUB_SHA" --commit-dirty=true 2>&1 | tee /dev/stderr)
+
+          if [[ "$production" == "true" ]]; then
+            listing=$(app "/api/ci/books/$SLUG/published" -H "Content-Type: application/json" --data-binary "@$out/catalog.json")
+            url=$(jq -r .url <<<"$listing")
+            if [[ "$(jq -r .status <<<"$listing")" == "unlisted" ]]; then
+              echo "::warning::'$SLUG' isn't listed on availabooks.com yet, so it's only at $url. A superuser lists it once."
+            fi
+            heading="Published"
+          else
+            url=$(grep -oiE 'alias URL:\s*https://[a-z0-9.-]+\.pages\.dev\S*' <<<"$log" | grep -oE 'https://\S+' | head -1 || true)
+            [[ -n "$url" ]] || url=$(grep -oE 'https://[a-z0-9.-]+\.pages\.dev\S*' <<<"$log" | head -1)
+            heading="Staged preview of \`$branch\`"
+          fi
+
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "### $heading: $url" >> "$GITHUB_STEP_SUMMARY"
