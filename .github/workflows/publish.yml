@@ -182,3 +182,32 @@ jobs:
 
           echo "url=$url" >> "$GITHUB_OUTPUT"
           echo "### $heading: $url" >> "$GITHUB_STEP_SUMMARY"
+
+  # Tells the AvailaBooks app how the run ended, so `availabooks publish` and
+  # `stage` (which wait on the app, not on GitHub) can print the URL or the
+  # failure. Runs after a failed build or deploy too, but not when cancelled
+  # by a newer push. Never sees the book or a Cloudflare token.
+  report:
+    needs: [build, deploy]
+    if: ${{ !cancelled() && needs.build.outputs.slug != '' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+      - name: Report the result to AvailaBooks
+        env:
+          SLUG: ${{ needs.build.outputs.slug }}
+          RESULT: ${{ needs.deploy.result }}
+          URL: ${{ needs.deploy.outputs.url }}
+        run: |
+          set -euo pipefail
+          if [[ "$RESULT" == "success" && -n "$URL" ]]; then
+            body=$(jq -n --arg url "$URL" '{status: "deployed", url: $url}')
+          else
+            body='{"status":"failed"}'
+          fi
+          oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$APP_ORIGIN" | jq -r .value)
+          echo "::add-mask::$oidc"
+          curl -fsS -o /dev/null -X POST -H "Authorization: Bearer $oidc" -H "Content-Type: application/json" \
+            --data "$body" "$APP_ORIGIN/api/ci/books/$SLUG/report"

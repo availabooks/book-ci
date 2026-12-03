@@ -2,8 +2,9 @@
 
 Builds and publishes an [AvailaBooks](https://availabooks.com) book from its GitHub repository, so an author never needs pandoc, wrangler or a Cloudflare account on their own computer.
 
-- A push to the book's `manuscript` branch publishes it to `availabooks.com/<slug>/`.
-- Running the workflow on any other branch (from the Actions tab, or `gh workflow run publish.yml --ref <branch>`) stages an unlisted preview at `<branch>.book-<slug>.pages.dev`.
+- A push to the book's `manuscript` branch publishes it to `availabooks.com/<slug>/`. `availabooks publish` does this: it merges the author's draft, pushes, and waits for the run.
+- A push to a `stage-<name>` branch stages an unlisted preview at `stage-<name>.book-<slug>.pages.dev`. `availabooks stage` pushes the author's draft there and waits for the URL.
+- The run's last job reports the result to the AvailaBooks app, which is how the author tools learn the URL without a GitHub sign-in of their own.
 - The run uses the GitHub Actions minutes of whoever owns the book's repository. It's free for public repositories.
 
 ## Using it in a book
@@ -14,7 +15,7 @@ Builds and publishes an [AvailaBooks](https://availabooks.com) book from its Git
    name: Publish
    on:
      push:
-       branches: [manuscript]
+       branches: [manuscript, "stage-*"]
      workflow_dispatch:
    concurrency:
      group: publish-${{ github.ref }}
@@ -30,18 +31,19 @@ Builds and publishes an [AvailaBooks](https://availabooks.com) book from its Git
 2. A book owner links the repository to the book: `availabooks ci link` (it defaults to the book's GitHub origin), or `availabooks ci link owner/repo`.
 3. Push to `manuscript`. The run's summary shows the URL.
 
-To stage every draft automatically, add `"draft-*"` to `branches`. Each push then uses build minutes.
+Ordinary draft saves don't trigger a run, so they use no build minutes.
 
 The repository's `config.json` must have an `appSlug`. A book that isn't listed on availabooks.com yet publishes to `book-<slug>.pages.dev` until a superuser lists it once.
 
 ## How it stays safe
 
-The workflow has two jobs, so the book's own content never runs where a credential exists:
+The book's own content only ever runs in the `build` job, which holds no credential:
 
 | Job | Can see | Does |
 |---|---|---|
 | `build` | the book (read-only), no tokens | Runs `availabooks ci-build`: `check`, then the same build the author tools use, with pinned pandoc and pandoc-crossref, all checksummed |
 | `deploy` | the built site, a GitHub OIDC token | Asks the AvailaBooks app for a 10-minute Cloudflare token, uploads with wrangler, refreshes the listing |
+| `report` | a GitHub OIDC token | Tells the app whether the run deployed (and where) or failed, for the author tools waiting on it |
 
 The app (`POST /api/ci/books/:slug/deploy-token` in `availabooks/app`) checks the run's OIDC token before answering:
 
