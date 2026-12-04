@@ -11,6 +11,8 @@
 #   deploy  never checks out the book. It proves itself to the AvailaBooks app
 #           with GitHub's OIDC token and gets a 10-minute Cloudflare token for
 #           the book's own Pages project, decided by the app from the slug.
+#           After a production deploy it also publishes the book's interview
+#           pages (rendered by build) to EPIC, with a grant from the app.
 # The app only answers runs of THIS file, from main or a vN tag, on a
 # GitHub-hosted runner, in the repository a book owner linked to the book.
 
@@ -27,10 +29,11 @@ permissions: {}
 
 env:
   APP_ORIGIN: https://app.availabooks.com
+  EPIC_ORIGIN: https://epic.availabooks.com
   # The availabooks CLI, bundled from book-tools (author/cli: npm run bundle)
   # and attached to a release of this repo.
-  CLI_URL: https://github.com/availabooks/book-ci/releases/download/cli-0.0.1/availabooks.cjs
-  CLI_SHA256: 1b87acab2b20ac913610dcc418628373aa7c2c7b945e36f40807ee7e8e427716
+  CLI_URL: https://github.com/availabooks/book-ci/releases/download/cli-0.0.2/availabooks.cjs
+  CLI_SHA256: fd6afa56e3f86caea0fa8a32ff372d3d9c12519c700b055bac86670f351ba830
   # pandoc-crossref must be the release built for this exact pandoc.
   PANDOC_URL: https://github.com/jgm/pandoc/releases/download/3.9.0.2/pandoc-3.9.0.2-1-amd64.deb
   PANDOC_SHA256: ce4ac48f48aa7eadc1f5dbdf3449a1739f188ecb8c5421c5adc070fe7479e567
@@ -91,7 +94,9 @@ jobs:
       - name: Build
         env:
           SLUG: ${{ steps.slug.outputs.slug }}
-        run: node "$RUNNER_TEMP/availabooks.cjs" ci-build --book "books/$SLUG" --out site --catalog catalog.json
+        run: |
+          node "$RUNNER_TEMP/availabooks.cjs" ci-build --book "books/$SLUG" --out site --catalog catalog.json \
+            --interviews interviews.json --report report.json
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -99,8 +104,18 @@ jobs:
           path: |
             site
             catalog.json
+            interviews.json
           retention-days: 1
           if-no-files-found: error
+
+      # What stopped the build (check errors first), for the report job.
+      - if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: report
+          path: report.json
+          retention-days: 1
+          if-no-files-found: ignore
 
   deploy:
     needs: build
@@ -174,6 +189,33 @@ jobs:
               echo "::warning::'$SLUG' isn't listed on availabooks.com yet, so it's only at $url. A superuser lists it once."
             fi
             heading="Published"
+
+            # The interview practice pages the chapters link to live on EPIC.
+            # The book is already live, so a problem here is a warning; the
+            # next publish sends them again.
+            interviews="$out/interviews.json"
+            count=$( [[ -f "$interviews" ]] && jq length "$interviews" || echo 0)
+            if (( count > 0 )); then
+              if epic=$(app "/api/ci/books/$SLUG/epic-grant"); then
+                auth="$(jq -r .exp <<<"$epic").$(jq -r .sig <<<"$epic")"
+                echo "::add-mask::$auth"
+                for ((i = 0; i < count; i++)); do
+                  id=$(jq -r ".[$i].id" "$interviews")
+                  if ! [[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$ ]]; then
+                    echo "::warning::Skipped an interview with an invalid id."
+                    continue
+                  fi
+                  if jq -c ".[$i].body" "$interviews" | curl -fsS -o /dev/null -X PUT -H "Authorization: Bearer $auth" \
+                    -H "Content-Type: application/json" --data-binary @- "$EPIC_ORIGIN/api/interviews/$SLUG/$id"; then
+                    echo "Interview $id: $EPIC_ORIGIN/interviews/$SLUG/$id/"
+                  else
+                    echo "::warning::Interview '$id' wasn't published to EPIC. Publishing again retries it."
+                  fi
+                done
+              else
+                echo "::warning::The interviews weren't published to EPIC. Publishing again retries them."
+              fi
+            fi
           else
             url=$(grep -oiE 'alias URL:\s*https://[a-z0-9.-]+\.pages\.dev\S*' <<<"$log" | grep -oE 'https://\S+' | head -1 || true)
             [[ -n "$url" ]] || url=$(grep -oE 'https://[a-z0-9.-]+\.pages\.dev\S*' <<<"$log" | head -1)
@@ -185,8 +227,9 @@ jobs:
 
   # Tells the AvailaBooks app how the run ended, so `availabooks publish` and
   # `stage` (which wait on the app, not on GitHub) can print the URL or the
-  # failure. Runs after a failed build or deploy too, but not when cancelled
-  # by a newer push. Never sees the book or a Cloudflare token.
+  # failure, with what stopped a failed build. Runs after a failed build or
+  # deploy too, but not when cancelled by a newer push. Never checks out the
+  # book or sees a Cloudflare token; it only passes the build's report on.
   report:
     needs: [build, deploy]
     if: ${{ !cancelled() && needs.build.outputs.slug != '' }}
@@ -194,6 +237,13 @@ jobs:
     permissions:
       id-token: write
     steps:
+      - if: ${{ needs.build.result == 'failure' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: report
+          path: ${{ runner.temp }}/report
+
       - name: Report the result to AvailaBooks
         env:
           SLUG: ${{ needs.build.outputs.slug }}
@@ -204,7 +254,13 @@ jobs:
           if [[ "$RESULT" == "success" && -n "$URL" ]]; then
             body=$(jq -n --arg url "$URL" '{status: "deployed", url: $url}')
           else
-            body='{"status":"failed"}'
+            # Only a failed build has a report; the app keeps 30 lines at most.
+            report="$RUNNER_TEMP/report/report.json"
+            problems='[]'
+            if [[ -f "$report" ]]; then
+              problems=$(jq -c '[.problems // [] | .[] | strings] | .[:30]' "$report" 2>/dev/null || echo '[]')
+            fi
+            body=$(jq -n --argjson problems "$problems" '{status: "failed", problems: $problems}')
           fi
           oidc=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$APP_ORIGIN" | jq -r .value)
